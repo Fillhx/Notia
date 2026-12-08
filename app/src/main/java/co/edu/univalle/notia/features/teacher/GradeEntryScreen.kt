@@ -21,39 +21,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -65,10 +59,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import co.edu.univalle.notia.R
-import co.edu.univalle.notia.core.ui.NotiaBackButton
+import co.edu.univalle.notia.core.grades.PASSING_GRADE
 import co.edu.univalle.notia.core.ui.NotiaPrimaryButton
 import co.edu.univalle.notia.core.ui.NotiaSecondaryButton
 import co.edu.univalle.notia.ui.theme.InterFontFamily
@@ -84,18 +79,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 
-// Colores del diseño (pantalla 5 y guía de estilo) que aún no están en ui/theme.
-private val ChipDraftBg = Color(0xFFECEDEF)
-private val ChipDraftText = Color(0xFF4B5563)
-private val PrimarySoft = Color(0xFFE8EDFB)
-private val GradeError = Color(0xFFB42318)
-private val SectionLabel = Color(0xFF3F4757)
-private val CellBorder = Color(0xFFD6D2C7)
-private val RowDivider = Color(0xFFEFECE5)
-private val EmptyDash = Color(0xFF7A8191)
-
 private const val AUTOSAVE_DELAY_MS = 1500L
-private const val MAX_TOTAL_PERCENTAGE = 100
 
 /** Estado de la pantalla de registro de notas de una materia. */
 private class GradeEntryState(
@@ -109,6 +93,11 @@ private class GradeEntryState(
     var activities by mutableStateOf<List<GradeActivity>>(emptyList())
         private set
     private var gradesByActivity: Map<String, Map<String, BigDecimal>> = emptyMap()
+    private var feedbackByActivity: Map<String, Map<String, String>> = emptyMap()
+
+    /** Comentarios de la actividad seleccionada, por id de estudiante (RF-13). */
+    var feedback by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
 
     var selectedId by mutableStateOf<String?>(null)
         private set
@@ -131,10 +120,6 @@ private class GradeEntryState(
         get() = selected?.status == ActivityStatus.PUBLISHED
     val totalPercentage: Int
         get() = activities.sumOf { it.percentage }
-    val remainingPercentage: Int
-        get() = (MAX_TOTAL_PERCENTAGE - totalPercentage).coerceAtLeast(0)
-    val canAddActivity: Boolean
-        get() = totalPercentage < MAX_TOTAL_PERCENTAGE
     val parsed: Map<String, GradeInput>
         get() = inputs.mapValues { parseGrade(it.value) }
     val isDirty: Boolean
@@ -143,6 +128,18 @@ private class GradeEntryState(
         get() = parsed.values.any { it is GradeInput.Invalid }
     val missingCount: Int
         get() = parsed.values.count { it is GradeInput.Empty }
+
+    /**
+     * RF-15: definitiva parcial preliminar del estudiante. En la actividad abierta usa lo que se
+     * está escribiendo, para que se actualice al instante.
+     */
+    fun preliminaryFor(studentId: String): PreliminaryGrade? = preliminaryGrade(activities) { activityId ->
+        if (activityId == selectedId) {
+            (parsed[studentId] as? GradeInput.Valid)?.value
+        } else {
+            gradesByActivity[activityId]?.get(studentId)
+        }
+    }
 
     suspend fun loadWorkspace(preferredActivityId: String? = selectedId) {
         isLoading = true
@@ -153,6 +150,7 @@ private class GradeEntryState(
             students = workspace.students
             activities = workspace.activities
             gradesByActivity = workspace.gradesByActivity
+            feedbackByActivity = workspace.feedbackByActivity
 
             val targetActivityId = preferredActivityId
                 ?.takeIf { id -> activities.any { it.id == id } }
@@ -165,6 +163,7 @@ private class GradeEntryState(
                 selectedId = null
                 inputs.clear()
                 savedInputs = emptyMap()
+                feedback = emptyMap()
             }
         } catch (e: Throwable) {
             errorMessage = (e as? TeacherRepositoryException)?.message
@@ -181,45 +180,22 @@ private class GradeEntryState(
         inputs.clear()
         students.forEach { inputs[it.id] = grades[it.id]?.toPlainString().orEmpty() }
         savedInputs = inputs.toMap()
+        feedback = feedbackByActivity[activityId].orEmpty()
         lastSavedAt = null
     }
 
-    suspend fun createActivity(name: String, percentage: Int, status: ActivityStatus): Boolean {
-        if (isSaving) return false
-        isSaving = true
+    suspend fun saveFeedback(studentId: String, text: String?) {
+        val activityId = selectedId ?: return
         errorMessage = null
-        return try {
-            val created = repo.createActivity(subjectId, name, percentage, status)
-            loadWorkspace(preferredActivityId = created.id)
-            true
+        try {
+            repo.saveFeedback(subjectId, activityId, studentId, text)
+            val updated = feedback.toMutableMap()
+            if (text == null) updated.remove(studentId) else updated[studentId] = text
+            feedback = updated
+            feedbackByActivity = feedbackByActivity + (activityId to updated)
         } catch (e: Throwable) {
             errorMessage = (e as? TeacherRepositoryException)?.message
-                ?: "No se pudo crear la actividad."
-            false
-        } finally {
-            isSaving = false
-        }
-    }
-
-    suspend fun updateActivity(
-        activityId: String,
-        name: String,
-        percentage: Int,
-        status: ActivityStatus,
-    ): Boolean {
-        if (isSaving) return false
-        isSaving = true
-        errorMessage = null
-        return try {
-            val updated = repo.updateActivity(subjectId, activityId, name, percentage, status)
-            loadWorkspace(preferredActivityId = updated.id)
-            true
-        } catch (e: Throwable) {
-            errorMessage = (e as? TeacherRepositoryException)?.message
-                ?: "No se pudo actualizar la actividad."
-            false
-        } finally {
-            isSaving = false
+                ?: "No se pudo guardar el comentario."
         }
     }
 
@@ -307,20 +283,24 @@ private sealed interface PendingDialog {
     data object Publish : PendingDialog
     data object SavePublished : PendingDialog
     data class DiscardAndSwitch(val activityId: String) : PendingDialog
-    data object CreateActivity : PendingDialog
-    data class EditActivity(val activity: GradeActivity) : PendingDialog
+
+    /** Salir a otra pantalla (esquema o historial) con notas publicadas editadas sin guardar. */
+    data class DiscardAndLeave(val then: () -> Unit) : PendingDialog
 }
 
-/** RF-10, RF-11, RF-12, RNF-06 · Figma "5. Docente · Registro de notas". */
+/** RF-11, RF-12, RF-13, RNF-06 · Figma "5. Docente · Registro de notas" y "9. Docente · Retroalimentación". */
 @Composable
 fun GradeEntryScreen(
     subjectId: String,
     onBack: () -> Unit,
+    onEditScheme: () -> Unit,
+    onOpenHistory: () -> Unit,
     repository: TeacherRepository = remember { FirestoreTeacherRepository() },
 ) {
     val scope = rememberCoroutineScope()
     val state = remember(subjectId, repository) { GradeEntryState(repository, subjectId) }
     var dialog by remember { mutableStateOf<PendingDialog?>(null) }
+    var feedbackStudent by remember { mutableStateOf<EnrolledStudent?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(subjectId, repository) {
@@ -340,6 +320,17 @@ fun GradeEntryScreen(
             if (state.selected != null && !state.isPublished && !state.hasErrors && state.isDirty) {
                 delay(AUTOSAVE_DELAY_MS)
                 state.saveDraft()
+            }
+        }
+    }
+
+    /** Antes de ir al esquema o al historial: guarda el borrador o pregunta si hay cambios publicados. */
+    fun leaveTo(then: () -> Unit) {
+        when {
+            state.isPublished && state.isDirty -> dialog = PendingDialog.DiscardAndLeave(then)
+            // Si el borrador no se pudo guardar se queda aquí: el error ya se muestra en pantalla.
+            else -> scope.launch {
+                if (!state.isDirty || state.saveDraft()) then()
             }
         }
     }
@@ -405,7 +396,7 @@ fun GradeEntryScreen(
                         title = subject?.name ?: "Materia",
                         subtitle = listOfNotNull(subject?.organizationName, subject?.periodName)
                             .joinToString(" · "),
-                        onBack = onBack
+                        onBack = { leaveTo(onBack) }
                     )
 
                     if (state.errorMessage != null) {
@@ -426,19 +417,14 @@ fun GradeEntryScreen(
                     ) {
                         Text(
                             text = "ACTIVIDAD",
-                            style = TextStyle(
-                                fontFamily = InterFontFamily,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                letterSpacing = 0.6.sp
-                            ),
+                            style = SectionLabelStyle,
                             color = SectionLabel,
                         )
                         Text(
                             text = "Total: ${state.totalPercentage} % / 100 %",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (state.totalPercentage > MAX_TOTAL_PERCENTAGE) GradeError else NotiaTextSecondary,
+                            color = if (state.totalPercentage != 100) ChipWarnText else NotiaTextSecondary,
                         )
                     }
 
@@ -456,7 +442,8 @@ fun GradeEntryScreen(
                                 now = now
                             ),
                             onSelect = ::switchActivity,
-                            onEdit = { dialog = PendingDialog.EditActivity(selectedActivity) }
+                            onEditScheme = { leaveTo(onEditScheme) },
+                            onOpenHistory = { leaveTo(onOpenHistory) },
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         StudentsHeader(count = state.students.size)
@@ -481,9 +468,12 @@ fun GradeEntryScreen(
                                 students = state.students,
                                 inputs = state.inputs,
                                 parsed = state.parsed,
+                                withFeedback = state.feedback.keys,
+                                preliminaryOf = state::preliminaryFor,
                                 onValueChange = { studentId, text ->
                                     state.inputs[studentId] = sanitizeGradeText(text)
-                                }
+                                },
+                                onOpenFeedback = { feedbackStudent = it },
                             )
                         }
                     } else {
@@ -496,7 +486,7 @@ fun GradeEntryScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "Esta materia aún no tiene actividades. Usa el botón \"Nueva actividad\" de abajo para crear una.",
+                                text = "Esta materia aún no tiene actividades. Crea el esquema de evaluación para empezar a registrar notas.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = NotiaTextSecondary,
                                 textAlign = TextAlign.Center,
@@ -509,14 +499,13 @@ fun GradeEntryScreen(
                 BottomActions(
                     hasActivity = selectedActivity != null,
                     hasStudents = state.students.isNotEmpty(),
-                    canAddActivity = state.canAddActivity,
                     totalPercentage = state.totalPercentage,
                     isPublished = state.isPublished,
                     isDirty = state.isDirty,
                     hasErrors = state.hasErrors,
                     isSaving = state.isSaving,
                     missingCount = state.missingCount,
-                    onCreateActivity = { dialog = PendingDialog.CreateActivity },
+                    onEditScheme = onEditScheme,
                     onSaveDraft = { scope.launch { state.saveDraft() } },
                     onPublish = { dialog = PendingDialog.Publish },
                     onSavePublished = { dialog = PendingDialog.SavePublished }
@@ -526,38 +515,6 @@ fun GradeEntryScreen(
     }
 
     when (val current = dialog) {
-        PendingDialog.CreateActivity -> ActivityFormDialog(
-            title = "Nueva actividad",
-            confirmLabel = "Crear",
-            initialName = "",
-            initialPercentage = "",
-            initialStatus = ActivityStatus.DRAFT,
-            maxAllowedPercentage = state.remainingPercentage,
-            currentTotalPercentage = state.totalPercentage,
-            onConfirm = { name, percentage, status ->
-                dialog = null
-                scope.launch { state.createActivity(name, percentage, status) }
-            },
-            onDismiss = { dialog = null }
-        )
-        is PendingDialog.EditActivity -> {
-            val maxForEdited = (MAX_TOTAL_PERCENTAGE - (state.totalPercentage - current.activity.percentage))
-                .coerceIn(0, MAX_TOTAL_PERCENTAGE)
-            ActivityFormDialog(
-                title = "Editar actividad",
-                confirmLabel = "Guardar",
-                initialName = current.activity.name,
-                initialPercentage = current.activity.percentage.toString(),
-                initialStatus = current.activity.status,
-                maxAllowedPercentage = maxForEdited,
-                currentTotalPercentage = state.totalPercentage - current.activity.percentage,
-                onConfirm = { name, percentage, status ->
-                    dialog = null
-                    scope.launch { state.updateActivity(current.activity.id, name, percentage, status) }
-                },
-                onDismiss = { dialog = null }
-            )
-        }
         PendingDialog.Publish -> ConfirmDialog(
             title = "¿Publicar ${state.selected?.name.orEmpty()}?",
             text = buildString {
@@ -592,144 +549,31 @@ fun GradeEntryScreen(
             },
             onDismiss = { dialog = null }
         )
+        is PendingDialog.DiscardAndLeave -> ConfirmDialog(
+            title = "¿Descartar cambios?",
+            text = "Hay cambios sin guardar en ${state.selected?.name.orEmpty()}.",
+            confirmLabel = "Descartar",
+            onConfirm = {
+                dialog = null
+                current.then()
+            },
+            onDismiss = { dialog = null }
+        )
         null -> Unit
     }
-}
 
-@Composable
-private fun ActivityFormDialog(
-    title: String,
-    confirmLabel: String,
-    initialName: String,
-    initialPercentage: String,
-    initialStatus: ActivityStatus,
-    maxAllowedPercentage: Int,
-    currentTotalPercentage: Int,
-    onConfirm: (name: String, percentage: Int, status: ActivityStatus) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var name by remember { mutableStateOf(initialName) }
-    var percentageText by remember { mutableStateOf(initialPercentage) }
-    var status by remember { mutableStateOf(initialStatus) }
-    var validationError by remember { mutableStateOf<String?>(null) }
-
-    val parsedPct = percentageText.trim().toIntOrNull()
-    val projectedTotal = currentTotalPercentage + (parsedPct ?: 0)
-    val exceedsLimit = parsedPct != null && parsedPct > maxAllowedPercentage
-
-    fun submit() {
-        val cleanName = name.trim()
-        when {
-            cleanName.isEmpty() ->
-                validationError = "Escribe un nombre para la actividad."
-            parsedPct == null || parsedPct !in 1..100 ->
-                validationError = "El porcentaje debe ser un número entre 1 y 100."
-            maxAllowedPercentage <= 0 ->
-                validationError = "Ya alcanzaste el 100 % entre las demás actividades."
-            parsedPct > maxAllowedPercentage ->
-                validationError = "La suma total superaría el 100 % ($projectedTotal %). Máximo disponible: $maxAllowedPercentage %."
-            else -> {
-                validationError = null
-                onConfirm(cleanName, parsedPct, status)
-            }
-        }
+    val activity = state.selected
+    val student = feedbackStudent
+    if (activity != null && student != null) {
+        FeedbackSheet(
+            student = student,
+            gradeText = state.inputs[student.id].orEmpty(),
+            activity = activity,
+            existing = state.feedback[student.id],
+            onSave = { text -> scope.launch { state.saveFeedback(student.id, text) } },
+            onDismiss = { feedbackStudent = null }
+        )
     }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(16.dp),
-        containerColor = NotiaSurface,
-        title = { Text(text = title, style = MaterialTheme.typography.titleLarge, color = NotiaInk) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "Porcentaje disponible: $maxAllowedPercentage % (acumulado: $currentTotalPercentage % / 100 %)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (exceedsLimit) GradeError else NotiaTextSecondary,
-                )
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = {
-                        name = it
-                        validationError = null
-                    },
-                    singleLine = true,
-                    label = { Text("Nombre de la actividad") },
-                    placeholder = { Text("Ej. Parcial 1") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = percentageText,
-                    onValueChange = { raw ->
-                        percentageText = raw.filter { it.isDigit() }.take(3)
-                        validationError = null
-                    },
-                    singleLine = true,
-                    isError = exceedsLimit || validationError != null,
-                    label = { Text("Porcentaje (1 - $maxAllowedPercentage)") },
-                    placeholder = { Text("Ej. 25") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    text = "Estado",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = NotiaTextSecondary,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = status == ActivityStatus.DRAFT,
-                        onClick = { status = ActivityStatus.DRAFT },
-                        label = { Text("Borrador") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = PrimarySoft,
-                            selectedLabelColor = NotiaPrimary,
-                        ),
-                    )
-                    FilterChip(
-                        selected = status == ActivityStatus.PUBLISHED,
-                        onClick = { status = ActivityStatus.PUBLISHED },
-                        label = { Text("Publicada") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = PrimarySoft,
-                            selectedLabelColor = NotiaPrimary,
-                        ),
-                    )
-                }
-                val liveWarning = validationError
-                    ?: if (exceedsLimit) {
-                        "La suma de las actividades llegaría a $projectedTotal % y no puede superar el 100 %."
-                    } else {
-                        null
-                    }
-                if (liveWarning != null) {
-                    Text(
-                        text = liveWarning,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GradeError,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = ::submit,
-                enabled = !exceedsLimit && maxAllowedPercentage > 0,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Text(
-                    text = confirmLabel,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (!exceedsLimit && maxAllowedPercentage > 0) NotiaPrimary else NotiaTextSecondary
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(text = "Cancelar", style = MaterialTheme.typography.titleMedium, color = NotiaTextSecondary)
-            }
-        }
-    )
 }
 
 private fun missingText(count: Int) = if (count == 1) "Falta 1 nota" else "Faltan $count notas"
@@ -752,39 +596,13 @@ private fun saveStatusText(
 }
 
 @Composable
-private fun SubjectHeader(title: String, subtitle: String, onBack: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        NotiaBackButton(onClick = onBack, icon = painterResource(R.drawable.ic_chevron_left))
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = NotiaInk,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (subtitle.isNotBlank()) {
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NotiaTextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ActivityCard(
     activities: List<GradeActivity>,
     selected: GradeActivity,
     saveStatus: String,
     onSelect: (String) -> Unit,
-    onEdit: () -> Unit,
+    onEditScheme: () -> Unit,
+    onOpenHistory: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(18.dp)
@@ -813,12 +631,12 @@ private fun ActivityCard(
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
-                    onClick = onEdit,
+                    onClick = onEditScheme,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_pencil),
-                        contentDescription = "Editar actividad",
+                        contentDescription = "Editar esquema de evaluación",
                         tint = NotiaPrimary,
                         modifier = Modifier.size(14.dp)
                     )
@@ -870,48 +688,40 @@ private fun ActivityCard(
                     }
                 )
             }
+            HorizontalDivider(color = RowDivider)
+            MenuAction(R.drawable.ic_pencil, "Editar esquema de evaluación") {
+                expanded = false
+                onEditScheme()
+            }
+            MenuAction(R.drawable.ic_clock, "Ver historial de cambios") {
+                expanded = false
+                onOpenHistory()
+            }
         }
     }
 }
 
 @Composable
-private fun ActivityStatusChip(status: ActivityStatus, long: Boolean) {
-    when (status) {
-        ActivityStatus.DRAFT -> StatusChip(
-            icon = R.drawable.ic_pencil,
-            text = if (long) "Borrador · solo tú" else "Borrador",
-            background = ChipDraftBg,
-            content = ChipDraftText
-        )
-        ActivityStatus.PUBLISHED -> StatusChip(
-            icon = R.drawable.ic_eye_small,
-            text = if (long) "Publicada" else "Publicada",
-            background = PrimarySoft,
-            content = NotiaPrimary
-        )
-    }
-}
-
-/** Chip de estado de la guía de estilo: icono + texto + color (RNF-09). */
-@Composable
-private fun StatusChip(@DrawableRes icon: Int, text: String, background: Color, content: Color) {
-    Row(
-        modifier = Modifier
-            .height(28.dp)
-            .background(background, RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(painter = painterResource(icon), contentDescription = null, tint = content, modifier = Modifier.size(14.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = content,
-            maxLines = 1,
-        )
-    }
+private fun MenuAction(@DrawableRes icon: Int, text: String, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = NotiaPrimary
+            )
+        },
+        leadingIcon = {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = null,
+                tint = NotiaPrimary,
+                modifier = Modifier.size(16.dp)
+            )
+        },
+        onClick = onClick
+    )
 }
 
 @Composable
@@ -922,12 +732,7 @@ private fun StudentsHeader(count: Int) {
     ) {
         Text(
             text = "ESTUDIANTES ($count)",
-            style = TextStyle(
-                fontFamily = InterFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp,
-                letterSpacing = 0.6.sp
-            ),
+            style = SectionLabelStyle,
             color = SectionLabel,
             modifier = Modifier.weight(1f)
         )
@@ -940,7 +745,10 @@ private fun StudentsCard(
     students: List<EnrolledStudent>,
     inputs: Map<String, String>,
     parsed: Map<String, GradeInput>,
+    withFeedback: Set<String>,
+    preliminaryOf: (studentId: String) -> PreliminaryGrade?,
     onValueChange: (studentId: String, text: String) -> Unit,
+    onOpenFeedback: (EnrolledStudent) -> Unit,
 ) {
     val shape = RoundedCornerShape(18.dp)
     Column(
@@ -956,7 +764,10 @@ private fun StudentsCard(
                 student = student,
                 text = inputs[student.id].orEmpty(),
                 isError = error != null,
-                onValueChange = { onValueChange(student.id, it) }
+                hasFeedback = student.id in withFeedback,
+                preliminary = preliminaryOf(student.id),
+                onValueChange = { onValueChange(student.id, it) },
+                onOpenFeedback = { onOpenFeedback(student) },
             )
             if (error != null) GradeErrorLine(message = error)
             if (index < students.lastIndex) HorizontalDivider(thickness = 1.dp, color = RowDivider)
@@ -969,49 +780,75 @@ private fun StudentGradeRow(
     student: EnrolledStudent,
     text: String,
     isError: Boolean,
+    hasFeedback: Boolean,
+    preliminary: PreliminaryGrade?,
     onValueChange: (String) -> Unit,
+    onOpenFeedback: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 68.dp)
-            .padding(vertical = 8.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .background(PrimarySoft, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = student.initials,
-                style = TextStyle(fontFamily = InterFontFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp),
-                color = NotiaPrimary,
-                maxLines = 1,
-            )
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(
+        // Tocar el nombre abre la retroalimentación (RF-13); la celda sigue siendo para la nota.
+        Row(
             modifier = Modifier
                 .weight(1f)
-                .padding(end = 12.dp)
+                .heightIn(min = 56.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = "Comentar", onClick = onOpenFeedback),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = student.name,
-                style = MaterialTheme.typography.titleMedium,
-                color = NotiaInk,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = student.code,
-                style = MaterialTheme.typography.bodySmall,
-                color = NotiaTextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            StudentAvatar(initials = student.initials)
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.padding(end = 12.dp)) {
+                Text(
+                    text = student.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NotiaInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = student.code,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NotiaTextSecondary,
+                        maxLines = 1,
+                    )
+                    if (hasFeedback) {
+                        Text(text = " · ", style = MaterialTheme.typography.bodySmall, color = NotiaTextSecondary)
+                        Icon(
+                            painter = painterResource(R.drawable.ic_comment),
+                            contentDescription = null,
+                            tint = NotiaPrimary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Con comentario",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = NotiaPrimary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (preliminary != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = preliminaryText(preliminary),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        // El número ya dice si va perdiendo; el color solo lo refuerza (RNF-09).
+                        color = if (preliminary.value < PASSING_GRADE) GradeError else NotiaTextSecondary,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         GradeCell(
             text = text,
@@ -1089,9 +926,9 @@ private fun GradeCell(
 }
 
 @Composable
-private fun GradeErrorLine(message: String) {
+internal fun GradeErrorLine(message: String, startPadding: Dp = 48.dp) {
     Row(
-        modifier = Modifier.padding(start = 48.dp, bottom = 10.dp),
+        modifier = Modifier.padding(start = startPadding, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -1109,14 +946,13 @@ private fun GradeErrorLine(message: String) {
 private fun BottomActions(
     hasActivity: Boolean,
     hasStudents: Boolean,
-    canAddActivity: Boolean,
     totalPercentage: Int,
     isPublished: Boolean,
     isDirty: Boolean,
     hasErrors: Boolean,
     isSaving: Boolean,
     missingCount: Int,
-    onCreateActivity: () -> Unit,
+    onEditScheme: () -> Unit,
     onSaveDraft: () -> Unit,
     onPublish: () -> Unit,
     onSavePublished: () -> Unit,
@@ -1127,55 +963,50 @@ private fun BottomActions(
             .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        NotiaSecondaryButton(
-            text = if (canAddActivity) "Nueva actividad" else "Nueva actividad (100%)",
-            onClick = onCreateActivity,
-            enabled = canAddActivity && !isSaving,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (hasActivity && hasStudents) {
-            if (isPublished) {
-                NotiaPrimaryButton(
-                    text = "Guardar cambios",
-                    onClick = onSavePublished,
-                    enabled = isDirty && !hasErrors && !isSaving,
-                    modifier = Modifier.fillMaxWidth(),
+        val schemeIncomplete = hasActivity && totalPercentage != 100
+        when {
+            !hasActivity -> NotiaPrimaryButton(
+                text = "Crear esquema de evaluación",
+                onClick = onEditScheme,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            !hasStudents -> Unit
+            isPublished -> NotiaPrimaryButton(
+                text = "Guardar cambios",
+                onClick = onSavePublished,
+                enabled = isDirty && !hasErrors && !isSaving,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            else -> Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                NotiaSecondaryButton(
+                    text = "Guardar borrador",
+                    onClick = onSaveDraft,
+                    enabled = !isSaving,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp)
                 )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    NotiaSecondaryButton(
-                        text = "Guardar borrador",
-                        onClick = onSaveDraft,
-                        enabled = !isSaving,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 4.dp)
-                    )
-                    NotiaPrimaryButton(
-                        text = "Publicar notas",
-                        onClick = onPublish,
-                        modifier = Modifier.weight(1f),
-                        enabled = !hasErrors && !isSaving,
-                        leadingIcon = painterResource(R.drawable.ic_eye),
-                        contentPadding = PaddingValues(horizontal = 8.dp)
-                    )
-                }
+                NotiaPrimaryButton(
+                    text = "Publicar notas",
+                    onClick = onPublish,
+                    modifier = Modifier.weight(1f),
+                    enabled = !hasErrors && !isSaving && !schemeIncomplete,
+                    leadingIcon = painterResource(R.drawable.ic_eye),
+                    contentPadding = PaddingValues(horizontal = 8.dp)
+                )
             }
         }
 
         Text(
             text = when {
-                totalPercentage > MAX_TOTAL_PERCENTAGE ->
-                    "Aviso: las actividades suman $totalPercentage % (superan el 100 %). Ajusta sus porcentajes."
-                !canAddActivity ->
-                    "Las actividades ya suman 100 %. Reduce un porcentaje para agregar otra actividad."
+                !hasActivity ->
+                    "Define las actividades y su porcentaje para registrar notas."
                 hasErrors ->
                     "Corrige las notas marcadas en rojo antes de continuar."
-                !hasActivity ->
-                    "Crea al menos una actividad para comenzar a registrar notas."
+                schemeIncomplete ->
+                    "El esquema suma $totalPercentage %: complétalo hasta 100 % con \"Editar\" para publicar."
                 !hasStudents ->
                     "Cuando haya estudiantes inscritos en la materia podrás registrar sus notas aquí."
                 isPublished ->
@@ -1187,7 +1018,8 @@ private fun BottomActions(
             },
             style = MaterialTheme.typography.bodySmall,
             color = when {
-                totalPercentage > MAX_TOTAL_PERCENTAGE || hasErrors -> GradeError
+                hasErrors -> GradeError
+                schemeIncomplete -> ChipWarnText
                 else -> NotiaTextSecondary
             },
             textAlign = TextAlign.Center,
@@ -1196,73 +1028,12 @@ private fun BottomActions(
     }
 }
 
-@Composable
-private fun ConfirmDialog(
-    title: String,
-    text: String,
-    confirmLabel: String,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(16.dp),
-        containerColor = NotiaSurface,
-        title = { Text(text = title, style = MaterialTheme.typography.titleLarge, color = NotiaInk) },
-        text = { Text(text = text, style = MaterialTheme.typography.bodyMedium, color = NotiaTextSecondary) },
-        confirmButton = {
-            TextButton(onClick = onConfirm, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(text = confirmLabel, style = MaterialTheme.typography.titleMedium, color = NotiaPrimary)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                Text(text = "Cancelar", style = MaterialTheme.typography.titleMedium, color = NotiaTextSecondary)
-            }
-        }
-    )
-}
-
 @Preview(showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun GradeEntryScreenPreview() {
-    val previewRepo = remember {
-        object : TeacherRepository {
-            override suspend fun getSubjects() = listOf(
-                TeacherSubject("sub-1", "Programación Móvil", "Univalle", "2026-II")
-            )
-            override suspend fun loadSubjectWorkspace(subjectId: String) = TeacherSubjectWorkspace(
-                subject = TeacherSubject(subjectId, "Programación Móvil", "Univalle", "2026-II"),
-                students = listOf(
-                    EnrolledStudent("u1", "Ana Castaño", "2380412"),
-                    EnrolledStudent("u2", "Brayan Mejía", "2380377"),
-                ),
-                activities = listOf(
-                    GradeActivity("a1", "Parcial 1", 30, ActivityStatus.DRAFT)
-                ),
-                gradesByActivity = mapOf("a1" to mapOf("u1" to BigDecimal("4.2"))),
-            )
-            override suspend fun createActivity(
-                subjectId: String,
-                name: String,
-                percentage: Int,
-                status: ActivityStatus,
-            ) = GradeActivity("a2", name, percentage, status)
-            override suspend fun updateActivity(
-                subjectId: String,
-                activityId: String,
-                name: String,
-                percentage: Int,
-                status: ActivityStatus,
-            ) = GradeActivity(activityId, name, percentage, status)
-            override suspend fun saveDraft(subjectId: String, activityId: String, values: Map<String, BigDecimal?>) = Unit
-            override suspend fun publishActivity(subjectId: String, activityId: String, values: Map<String, BigDecimal?>) = Unit
-            override suspend fun updatePublishedGrades(subjectId: String, activityId: String, values: Map<String, BigDecimal?>) = Unit
-        }
-    }
     NotiaTheme {
         Surface(color = NotiaPaper) {
-            GradeEntryScreen(subjectId = "sub-1", onBack = {}, repository = previewRepo)
+            GradeEntryScreen(subjectId = "sub-1", onBack = {}, onEditScheme = {}, onOpenHistory = {}, repository = PreviewTeacherRepository)
         }
     }
 }
