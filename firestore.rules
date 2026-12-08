@@ -35,6 +35,24 @@ service cloud.firestore {
       return request.auth.uid in get(/databases/$(database)/documents/organizations/$(orgId)/subjects/$(subjectId)).data.studentIds;
     }
 
+    // Actividad del esquema (RF-10): nombre, porcentaje entero 1..100 y estado válido.
+    function validActivity(d) {
+      return d.nombre is string && d.nombre.size() > 0
+        && d.porcentaje is int && d.porcentaje >= 1 && d.porcentaje <= 100
+        && d.estado in ['borrador', 'publicada'];
+    }
+
+    // Nota (RF-11, RF-13): solo estos campos; la nota es opcional (puede haber solo comentario)
+    // y va de 0.0 a 5.0; el comentario tiene máximo 500 caracteres.
+    function validGrade(d) {
+      return d.keys().hasOnly(['studentId', 'activityId', 'nota', 'estado', 'retroalimentacion', 'actualizadoEn'])
+        && d.studentId is string
+        && d.activityId is string
+        && d.estado in ['borrador', 'publicada']
+        && (!('nota' in d) || (d.nota is number && d.nota >= 0 && d.nota <= 5))
+        && (!('retroalimentacion' in d) || (d.retroalimentacion is string && d.retroalimentacion.size() <= 500));
+    }
+
     // Búsqueda de "mis organizaciones" (RF-05): solo devuelve membresías propias.
     match /{path=**}/members/{memberId} {
       allow read: if signedIn() && resource.data.uid == request.auth.uid;
@@ -96,7 +114,9 @@ service cloud.firestore {
           allow read: if belongsToOrganization(orgId)
             && (!isStudent(orgId)
                 || (resource.data.estado == 'publicada' && isEnrolled(orgId, subjectId)));
-          allow write: if hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId);
+          allow create, update: if (hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId))
+            && validActivity(request.resource.data);
+          allow delete: if hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId);
         }
 
         // Notas: el estudiante solo lee las suyas y publicadas;
@@ -105,13 +125,19 @@ service cloud.firestore {
           allow read: if belongsToOrganization(orgId)
             && (!isStudent(orgId)
                 || (resource.data.studentId == request.auth.uid && resource.data.estado == 'publicada'));
-          allow write: if hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId);
+          allow create, update: if (hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId))
+            && validGrade(request.resource.data);
+          allow delete: if hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId);
         }
 
-        // Historial: nunca visible para estudiantes; Coordinación o docente asignado pueden crear.
+        // Historial (RF-19, RN-08): nunca visible para estudiantes; se crea a nombre de quien hace
+        // el cambio y no se edita ni se borra.
         match /history/{historyId} {
           allow read: if belongsToOrganization(orgId) && !isStudent(orgId);
-          allow create: if hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId);
+          allow create: if (hasCoordinatorRole(orgId) || isAssignedTeacher(orgId, subjectId))
+            && request.resource.data.authorId == request.auth.uid
+            && request.resource.data.studentId is string
+            && request.resource.data.activityId is string;
         }
       }
 
