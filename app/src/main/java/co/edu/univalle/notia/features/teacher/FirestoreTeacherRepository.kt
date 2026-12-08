@@ -8,9 +8,12 @@ import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentReference
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.WriteBatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -24,27 +27,24 @@ import kotlin.coroutines.resumeWithException
 class TeacherRepositoryException(override val message: String, cause: Throwable? = null) : Exception(message, cause)
 
 interface TeacherRepository {
-    suspend fun getSubjects(): List<TeacherSubject>
+    /** Materias asignadas al docente con lo necesario para "Mis materias". */
+    suspend fun getSubjectOverviews(): List<TeacherSubjectOverview>
     suspend fun loadSubjectWorkspace(subjectId: String): TeacherSubjectWorkspace
     suspend fun saveDraft(subjectId: String, activityId: String, values: Map<String, BigDecimal?>)
     suspend fun publishActivity(subjectId: String, activityId: String, values: Map<String, BigDecimal?>)
     suspend fun updatePublishedGrades(subjectId: String, activityId: String, values: Map<String, BigDecimal?>)
 
-    // Dentro de interface TeacherRepository:
-    suspend fun createActivity(
-        subjectId: String,
-        name: String,
-        percentage: Int,
-        status: ActivityStatus = ActivityStatus.DRAFT,
-    ): GradeActivity
+    /** RF-13: guarda o quita (`text = null`) el comentario de un estudiante en una actividad. */
+    suspend fun saveFeedback(subjectId: String, activityId: String, studentId: String, text: String?)
 
-    suspend fun updateActivity(
-        subjectId: String,
-        activityId: String,
-        name: String,
-        percentage: Int,
-        status: ActivityStatus,
-    ): GradeActivity
+    /**
+     * RF-10 y RN-03: reemplaza el esquema de la materia. Debe sumar 100 %; las actividades nuevas
+     * quedan en borrador y no se elimina una actividad que tenga notas.
+     */
+    suspend fun saveScheme(subjectId: String, entries: List<SchemeEntry>)
+
+    /** RF-19 y RN-08: cambios hechos a notas publicadas de la materia. */
+    suspend fun loadHistory(subjectId: String): List<GradeChange>
 }
 
 data class TeacherSubjectWorkspace(
@@ -52,7 +52,11 @@ data class TeacherSubjectWorkspace(
     val students: List<EnrolledStudent>,
     val activities: List<GradeActivity>,
     val gradesByActivity: Map<String, Map<String, BigDecimal>>,
-)
+    /** feedbackByActivity[activityId][studentId] (RF-13). */
+    val feedbackByActivity: Map<String, Map<String, String>> = emptyMap(),
+) {
+    fun gradeCount(activityId: String): Int = gradesByActivity[activityId]?.size ?: 0
+}
 
 class FirestoreTeacherRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
@@ -81,7 +85,7 @@ class FirestoreTeacherRepository(
     private fun subjectRef(orgId: String, subjectId: String): DocumentReference =
         orgRef(orgId).collection("subjects").document(subjectId)
 
-    override suspend fun getSubjects(): List<TeacherSubject> = guarded {
+    override suspend fun getSubjectOverviews(): List<TeacherSubjectOverview> = guarded {
         val s = session()
         val subjects = orgRef(s.orgId).collection("subjects")
         val legacySubjects = subjects.whereEqualTo("docenteId", s.uid).get().awaitTask()
@@ -89,18 +93,83 @@ class FirestoreTeacherRepository(
         val subjectDocs = (legacySubjects.documents + assignedSubjects.documents).distinctBy { it.id }
 
         val periodNames = loadPeriodNames(s.orgId)
-        subjectDocs.map { doc ->
-            val data = doc.data.orEmpty()
-            val periodId = data.text("periodoId", "periodId")
-            TeacherSubject(
-                id = doc.id,
-                name = data.text("nombre", "name") ?: "Materia sin nombre",
-                organizationName = data.text("organizacionNombre", "organizationName") ?: s.orgName,
-                periodName = data.text("periodoNombre", "periodName")
-                    ?: periodId?.let { periodNames[it] }
-                    ?: "Periodo actual",
+        coroutineScope {
+            subjectDocs.map { doc ->
+                async {
+                    val data = doc.data.orEmpty()
+                    val subRef = doc.reference
+                    val activities = async { subRef.collection("activities").get().awaitTask() }
+                    val grades = async { subRef.collection("grades").get().awaitTask() }
+                    TeacherSubjectOverview(
+                        subject = subjectFrom(doc.id, data, s.orgName, periodNames),
+                        studentCount = studentIdsOf(data).size,
+                        activities = activities.await().documents.map { activityFrom(it.id, it.data.orEmpty()) },
+                        gradeCounts = gradesByActivity(grades.await().documents.map { it.data.orEmpty() })
+                            .mapValues { it.value.size },
+                    )
+                }
+            }.awaitAll()
+        }.sortedBy { it.subject.name.lowercase() }
+    }
+
+    private fun subjectFrom(
+        id: String,
+        data: Map<String, Any?>,
+        orgName: String,
+        periodNames: Map<String, String>,
+    ): TeacherSubject {
+        val periodId = data.text("periodoId", "periodId")
+        return TeacherSubject(
+            id = id,
+            name = data.text("nombre", "name") ?: "Materia sin nombre",
+            organizationName = data.text("organizacionNombre", "organizationName") ?: orgName,
+            periodName = data.text("periodoNombre", "periodName")
+                ?: periodId?.let { periodNames[it] }
+                ?: "Periodo actual",
+        )
+    }
+
+    private fun studentIdsOf(subjectData: Map<String, Any?>): List<String> =
+        (subjectData["studentIds"] as? Collection<*>)
+            ?.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
+            ?.distinct()
+            .orEmpty()
+
+    private fun isPublishedRaw(raw: String?): Boolean =
+        raw?.lowercase().let { it == "publicada" || it == "published" }
+
+    private fun activityFrom(id: String, d: Map<String, Any?>) = GradeActivity(
+        id = id,
+        name = d.text("nombre", "name") ?: "Actividad",
+        percentage = parsePercentage(d["porcentaje"] ?: d["percentage"]) ?: 0,
+        status = if (isPublishedRaw(d.text("estado", "status"))) ActivityStatus.PUBLISHED else ActivityStatus.DRAFT,
+    )
+
+    /** gradesByActivity[activityId][studentId]; las celdas sin nota (solo comentario) no cuentan. */
+    private fun gradesByActivity(gradeDocs: List<Map<String, Any?>>): Map<String, Map<String, BigDecimal>> {
+        val result = mutableMapOf<String, MutableMap<String, BigDecimal>>()
+        gradeDocs.forEach { d ->
+            val activityId = d.text("activityId") ?: return@forEach
+            val studentId = d.text("studentId") ?: return@forEach
+            val parsed = parseGradeBigDecimal(d["nota"] ?: d["valor"] ?: d["grade"]) ?: return@forEach
+            result.getOrPut(activityId) { mutableMapOf() }[studentId] = parsed
+        }
+        return result
+    }
+
+    /**
+     * Quitar una nota no debe borrar el comentario (RF-13): si el documento tiene retroalimentación
+     * solo se quita la nota; si no, se borra el documento.
+     */
+    private fun clearGrade(batch: WriteBatch, doc: DocumentSnapshot, rawStatus: String, now: Timestamp) {
+        if (doc.data.orEmpty().text("retroalimentacion") != null) {
+            batch.update(
+                doc.reference,
+                mapOf("nota" to FieldValue.delete(), "estado" to rawStatus, "actualizadoEn" to now)
             )
-        }.sortedBy { it.name.lowercase() }
+        } else {
+            batch.delete(doc.reference)
+        }
     }
 
     override suspend fun loadSubjectWorkspace(subjectId: String): TeacherSubjectWorkspace = guarded {
@@ -119,58 +188,31 @@ class FirestoreTeacherRepository(
             throw TeacherRepositoryException("No tienes asignada esta materia.")
         }
 
-        val periodNames = loadPeriodNames(s.orgId)
-        val periodId = subData.text("periodoId", "periodId")
-        val subject = TeacherSubject(
-            id = subSnap.id,
-            name = subData.text("nombre", "name") ?: "Materia sin nombre",
-            organizationName = subData.text("organizacionNombre", "organizationName") ?: s.orgName,
-            periodName = subData.text("periodoNombre", "periodName")
-                ?: periodId?.let { periodNames[it] }
-                ?: "Periodo actual",
-        )
-
-        val studentIds = (subData["studentIds"] as? Collection<*>)
-            ?.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
-            ?.distinct()
-            .orEmpty()
+        val subject = subjectFrom(subSnap.id, subData, s.orgName, loadPeriodNames(s.orgId))
+        val studentIds = studentIdsOf(subData)
 
         coroutineScope {
             val studentsDeferred = async { resolveStudents(s.orgId, studentIds) }
             val activitiesDeferred = async { subRef.collection("activities").get().awaitTask() }
             val gradesDeferred = async { subRef.collection("grades").get().awaitTask() }
 
-            val activities = activitiesDeferred.await().documents.map { doc ->
-                val d = doc.data.orEmpty()
-                val rawEstado = d.text("estado", "status")?.lowercase()
-                val status = if (rawEstado == "publicada" || rawEstado == "published") {
-                    ActivityStatus.PUBLISHED
-                } else {
-                    ActivityStatus.DRAFT
-                }
-                val pct = parsePercentage(d["porcentaje"] ?: d["percentage"]) ?: 0
-                GradeActivity(
-                    id = doc.id,
-                    name = d.text("nombre", "name") ?: "Actividad",
-                    percentage = pct,
-                    status = status,
-                )
-            }
+            val activities = activitiesDeferred.await().documents.map { activityFrom(it.id, it.data.orEmpty()) }
+            val gradeDocs = gradesDeferred.await().documents.map { it.data.orEmpty() }
 
-            val gradesByActivity = mutableMapOf<String, MutableMap<String, BigDecimal>>()
-            gradesDeferred.await().documents.forEach { doc ->
-                val d = doc.data.orEmpty()
+            val feedbackByActivity = mutableMapOf<String, MutableMap<String, String>>()
+            gradeDocs.forEach { d ->
                 val activityId = d.text("activityId") ?: return@forEach
                 val studentId = d.text("studentId") ?: return@forEach
-                val parsed = parseGradeBigDecimal(d["nota"] ?: d["valor"] ?: d["grade"]) ?: return@forEach
-                gradesByActivity.getOrPut(activityId) { mutableMapOf() }[studentId] = parsed
+                val feedback = d.text("retroalimentacion") ?: return@forEach
+                feedbackByActivity.getOrPut(activityId) { mutableMapOf() }[studentId] = feedback
             }
 
             TeacherSubjectWorkspace(
                 subject = subject,
                 students = studentsDeferred.await(),
                 activities = activities,
-                gradesByActivity = gradesByActivity.mapValues { it.value.toMap() },
+                gradesByActivity = gradesByActivity(gradeDocs),
+                feedbackByActivity = feedbackByActivity,
             )
         }
     }
@@ -200,7 +242,7 @@ class FirestoreTeacherRepository(
         values.forEach { (studentId, gradeValue) ->
             val existingDoc = existingByStudent[studentId]
             if (gradeValue == null) {
-                existingDoc?.reference?.let { batch.delete(it) }
+                existingDoc?.let { clearGrade(batch, it, "borrador", now) }
             } else {
                 val targetRef = existingDoc?.reference ?: gradesCol.document("${activityId}_${studentId}")
                 batch.set(
@@ -235,6 +277,15 @@ class FirestoreTeacherRepository(
         val activityName = actSnap.data.orEmpty().text("nombre", "name") ?: "Actividad"
         val now = Timestamp.now()
 
+        // RN-03: no se publica si el esquema no suma exactamente 100 %.
+        val schemeTotal = subRef.collection("activities").get().awaitTask().documents
+            .sumOf { activityFrom(it.id, it.data.orEmpty()).percentage }
+        if (schemeTotal != 100) {
+            throw TeacherRepositoryException(
+                "El esquema suma $schemeTotal %. Complétalo hasta 100 % antes de publicar."
+            )
+        }
+
         val gradesCol = subRef.collection("grades")
         val existingSnap = gradesCol.whereEqualTo("activityId", activityId).get().awaitTask()
         val existingByStudent = existingSnap.documents.associateBy {
@@ -248,7 +299,7 @@ class FirestoreTeacherRepository(
         values.forEach { (studentId, gradeValue) ->
             val existingDoc = existingByStudent[studentId]
             if (gradeValue == null) {
-                existingDoc?.reference?.let { batch.delete(it) }
+                existingDoc?.let { clearGrade(batch, it, "publicada", now) }
             } else {
                 val targetRef = existingDoc?.reference ?: gradesCol.document("${activityId}_${studentId}")
                 batch.set(
@@ -319,7 +370,7 @@ class FirestoreTeacherRepository(
             if (!changed) return@forEach
 
             if (newGrade == null) {
-                existingDoc?.reference?.let { batch.delete(it) }
+                existingDoc?.let { clearGrade(batch, it, "publicada", now) }
             } else {
                 val targetRef = existingDoc?.reference ?: gradesCol.document("${activityId}_${studentId}")
                 batch.set(
@@ -366,6 +417,132 @@ class FirestoreTeacherRepository(
         Unit
     }
 
+    override suspend fun saveFeedback(
+        subjectId: String,
+        activityId: String,
+        studentId: String,
+        text: String?,
+    ) = guarded {
+        val s = session()
+        val subRef = subjectRef(s.orgId, subjectId)
+        val actSnap = subRef.collection("activities").document(activityId).get().awaitTask()
+        if (!actSnap.exists()) throw TeacherRepositoryException("La actividad no existe.")
+        // El comentario se ve con la misma regla que la nota: solo si la actividad está publicada (RN-06).
+        val rawStatus = if (isPublishedRaw(actSnap.data.orEmpty().text("estado", "status"))) "publicada" else "borrador"
+
+        val gradesCol = subRef.collection("grades")
+        val existing = gradesCol
+            .whereEqualTo("activityId", activityId)
+            .whereEqualTo("studentId", studentId)
+            .get().awaitTask().documents.firstOrNull()
+        val now = Timestamp.now()
+
+        if (text != null) {
+            (existing?.reference ?: gradesCol.document("${activityId}_${studentId}")).set(
+                mapOf(
+                    "studentId" to studentId,
+                    "activityId" to activityId,
+                    "estado" to rawStatus,
+                    "retroalimentacion" to text,
+                    "actualizadoEn" to now,
+                ),
+                SetOptions.merge()
+            ).awaitTask()
+        } else if (existing != null) {
+            val hasGrade = parseGradeBigDecimal(existing.data.orEmpty()["nota"]) != null
+            if (hasGrade) {
+                existing.reference.update(
+                    mapOf("retroalimentacion" to FieldValue.delete(), "actualizadoEn" to now)
+                ).awaitTask()
+            } else {
+                existing.reference.delete().awaitTask()
+            }
+        }
+        Unit
+    }
+
+    override suspend fun saveScheme(subjectId: String, entries: List<SchemeEntry>) = guarded {
+        if (entries.any { it.name.isBlank() || it.percentage !in 1..100 }) {
+            throw TeacherRepositoryException("Revisa el nombre y el porcentaje de cada actividad.")
+        }
+        if (entries.sumOf { it.percentage } != 100) {
+            throw TeacherRepositoryException("Los porcentajes deben sumar exactamente 100 %.")
+        }
+        val s = session()
+        val subRef = subjectRef(s.orgId, subjectId)
+        val activitiesCol = subRef.collection("activities")
+        val currentDocs = activitiesCol.get().awaitTask().documents
+        val gradeDocs = subRef.collection("grades").get().awaitTask().documents
+        val gradedActivityIds = gradesByActivity(gradeDocs.map { it.data.orEmpty() }).keys
+
+        val keptIds = entries.mapNotNull { it.id }.toSet()
+        val removed = currentDocs.filter { it.id !in keptIds }
+        removed.firstOrNull { it.id in gradedActivityIds }?.let { doc ->
+            val name = doc.data.orEmpty().text("nombre", "name") ?: "Una actividad"
+            throw TeacherRepositoryException("$name tiene notas y no se puede eliminar.")
+        }
+        val currentIds = currentDocs.map { it.id }.toSet()
+        if (entries.any { it.id != null && it.id !in currentIds }) {
+            throw TeacherRepositoryException("El esquema cambió mientras lo editabas. Vuelve a abrirlo.")
+        }
+
+        val now = Timestamp.now()
+        val batch = db.batch()
+        removed.forEach { doc ->
+            batch.delete(doc.reference)
+            // Celdas sin nota de esa actividad (vacías o solo con comentario).
+            gradeDocs.filter { it.data.orEmpty().text("activityId") == doc.id }.forEach { batch.delete(it.reference) }
+        }
+        entries.forEach { entry ->
+            val fields = mapOf(
+                "nombre" to entry.name.trim(),
+                "porcentaje" to entry.percentage,
+                "actualizadoEn" to now,
+            )
+            if (entry.id == null) {
+                batch.set(activitiesCol.document(), fields + ("estado" to "borrador"))
+            } else {
+                batch.update(activitiesCol.document(entry.id), fields)
+            }
+        }
+        batch.commit().awaitTask()
+        Unit
+    }
+
+    override suspend fun loadHistory(subjectId: String): List<GradeChange> = guarded {
+        val s = session()
+        val docs = subjectRef(s.orgId, subjectId).collection("history").get().awaitTask().documents
+            .map { it.data.orEmpty() }
+        val authorNames = coroutineScope {
+            docs.mapNotNull { it.text("authorId") }.distinct().map { authorId ->
+                async { authorId to authorName(s, authorId) }
+            }.awaitAll().toMap()
+        }
+        docs.mapNotNull { d ->
+            val timestamp = (d["timestamp"] as? Timestamp)?.toDate()?.time ?: return@mapNotNull null
+            GradeChange(
+                activityId = d.text("activityId") ?: return@mapNotNull null,
+                studentId = d.text("studentId") ?: return@mapNotNull null,
+                oldValue = parseGradeBigDecimal(d["oldValue"]),
+                newValue = parseGradeBigDecimal(d["newValue"]),
+                author = d.text("authorId")?.let { authorNames[it] } ?: "Docente",
+                timestamp = timestamp,
+            )
+        }
+    }
+
+    private suspend fun authorName(s: Session, authorId: String): String {
+        if (authorId == s.uid) {
+            auth.currentUser?.displayName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return try {
+            orgRef(s.orgId).collection("members").document(authorId).get().awaitTask()
+                .data.orEmpty().text("nombre", "name")
+        } catch (_: Exception) {
+            null
+        } ?: "Docente"
+    }
+
     private suspend fun loadPeriodNames(orgId: String): Map<String, String> = try {
         orgRef(orgId).collection("periods").get().awaitTask().documents.associate { doc ->
             val name = doc.data.orEmpty().text("nombre", "name") ?: doc.id
@@ -374,204 +551,6 @@ class FirestoreTeacherRepository(
     } catch (_: Exception) {
         emptyMap()
     }
-
-    override suspend fun createActivity(
-        subjectId: String,
-        name: String,
-        percentage: Int,
-        status: ActivityStatus,
-    ): GradeActivity = guarded {
-        val s = session()
-        val cleanName = name.trim()
-        if (cleanName.isEmpty()) {
-            throw TeacherRepositoryException("Ingresa el nombre de la actividad.")
-        }
-        if (percentage !in 1..100) {
-            throw TeacherRepositoryException("El porcentaje debe estar entre 1 y 100.")
-        }
-
-        val subRef = subjectRef(s.orgId, subjectId)
-        val subSnap = subRef.get().awaitTask()
-        if (!subSnap.exists()) {
-            throw TeacherRepositoryException("La materia no existe.")
-        }
-
-        val existingActivities = subRef.collection("activities").get().awaitTask().documents
-        val currentTotal = existingActivities.sumOf { doc ->
-            val d = doc.data.orEmpty()
-            parsePercentage(d["porcentaje"] ?: d["percentage"]) ?: 0
-        }
-        if (currentTotal + percentage > 100) {
-            val available = (100 - currentTotal).coerceAtLeast(0)
-            throw TeacherRepositoryException(
-                if (available == 0) {
-                    "Las actividades ya suman 100 %. Reduce el porcentaje de otra actividad antes de agregar una nueva."
-                } else {
-                    "La suma de porcentajes superaría el 100 % (actual: $currentTotal %, disponible:$available %)."
-                }
-            )
-        }
-
-        val subData = subSnap.data.orEmpty()
-        val subjectName = subData.text("nombre", "name") ?: "Materia"
-        val studentIds = (subData["studentIds"] as? Collection<*>)
-            ?.mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
-            ?.distinct()
-            .orEmpty()
-
-        val now = Timestamp.now()
-        val rawStatus = if (status == ActivityStatus.PUBLISHED) "publicada" else "borrador"
-        val actRef = subRef.collection("activities").document()
-        val gradesCol = subRef.collection("grades")
-        val noticesCol = orgRef(s.orgId).collection("notices")
-
-        val batch = db.batch()
-        batch.set(
-            actRef,
-            mapOf(
-                "nombre" to cleanName,
-                "porcentaje" to percentage,
-                "estado" to rawStatus,
-                "actualizadoEn" to now,
-            )
-        )
-
-        studentIds.forEach { studentId ->
-            val gradeRef = gradesCol.document("${actRef.id}_${studentId}")
-            batch.set(
-                gradeRef,
-                mapOf(
-                    "studentId" to studentId,
-                    "activityId" to actRef.id,
-                    "estado" to rawStatus,
-                    "actualizadoEn" to now,
-                ),
-                SetOptions.merge()
-            )
-            if (status == ActivityStatus.PUBLISHED) {
-                batch.set(
-                    noticesCol.document(),
-                    mapOf(
-                        "studentId" to studentId,
-                        "subjectId" to subjectId,
-                        "subjectName" to subjectName,
-                        "activityId" to actRef.id,
-                        "activityName" to cleanName,
-                        "type" to "grade_published",
-                        "createdAt" to now,
-                        "read" to false,
-                    )
-                )
-            }
-        }
-
-        batch.commit().awaitTask()
-        GradeActivity(
-            id = actRef.id,
-            name = cleanName,
-            percentage = percentage,
-            status = status,
-        )
-    }
-
-    override suspend fun updateActivity(
-        subjectId: String,
-        activityId: String,
-        name: String,
-        percentage: Int,
-        status: ActivityStatus,
-    ): GradeActivity = guarded {
-        val s = session()
-        val cleanName = name.trim()
-        if (cleanName.isEmpty()) {
-            throw TeacherRepositoryException("Ingresa el nombre de la actividad.")
-        }
-        if (percentage !in 1..100) {
-            throw TeacherRepositoryException("El porcentaje debe estar entre 1 y 100.")
-        }
-
-        val subRef = subjectRef(s.orgId, subjectId)
-        val actRef = subRef.collection("activities").document(activityId)
-        val subSnap = subRef.get().awaitTask()
-        val actSnap = actRef.get().awaitTask()
-        if (!actSnap.exists()) {
-            throw TeacherRepositoryException("La actividad no existe.")
-        }
-
-        val otherActivities = subRef.collection("activities").get().awaitTask().documents
-            .filter { it.id != activityId }
-        val otherTotal = otherActivities.sumOf { doc ->
-            val d = doc.data.orEmpty()
-            parsePercentage(d["porcentaje"] ?: d["percentage"]) ?: 0
-        }
-        if (otherTotal + percentage > 100) {
-            val available = (100 - otherTotal).coerceAtLeast(0)
-            throw TeacherRepositoryException(
-                "La suma de porcentajes superaría el 100 % (otras actividades: $otherTotal %, máximo disponible: $available %)."
-            )
-        }
-
-        val previousStatusRaw = actSnap.data.orEmpty().text("estado", "status")?.lowercase()
-        val wasPublished = previousStatusRaw == "publicada" || previousStatusRaw == "published"
-        val nowPublished = status == ActivityStatus.PUBLISHED
-        val newRawStatus = if (nowPublished) "publicada" else "borrador"
-        val subjectName = subSnap.data.orEmpty().text("nombre", "name") ?: "Materia"
-        val now = Timestamp.now()
-
-        val gradesSnap = subRef.collection("grades")
-            .whereEqualTo("activityId", activityId)
-            .get()
-            .awaitTask()
-        val noticesCol = orgRef(s.orgId).collection("notices")
-
-        val batch = db.batch()
-        batch.update(
-            actRef,
-            mapOf(
-                "nombre" to cleanName,
-                "porcentaje" to percentage,
-                "estado" to newRawStatus,
-                "actualizadoEn" to now,
-            )
-        )
-
-        gradesSnap.documents.forEach { gradeDoc ->
-            batch.update(
-                gradeDoc.reference,
-                mapOf(
-                    "estado" to newRawStatus,
-                    "actualizadoEn" to now,
-                )
-            )
-            if (!wasPublished && nowPublished) {
-                val studentId = gradeDoc.data.orEmpty().text("studentId")
-                if (studentId != null) {
-                    batch.set(
-                        noticesCol.document(),
-                        mapOf(
-                            "studentId" to studentId,
-                            "subjectId" to subjectId,
-                            "subjectName" to subjectName,
-                            "activityId" to activityId,
-                            "activityName" to cleanName,
-                            "type" to "grade_published",
-                            "createdAt" to now,
-                            "read" to false,
-                        )
-                    )
-                }
-            }
-        }
-
-        batch.commit().awaitTask()
-        GradeActivity(
-            id = activityId,
-            name = cleanName,
-            percentage = percentage,
-            status = status,
-        )
-    }
-
 
     private suspend fun resolveStudents(orgId: String, studentIds: List<String>): List<EnrolledStudent> {
         if (studentIds.isEmpty()) return emptyList()
