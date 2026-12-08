@@ -27,7 +27,13 @@ service cloud.firestore {
       return signedIn()
         && belongsToOrganization(orgId)
         && memberData(orgId).data.rol == 'Docente'
-        && get(/databases/$(database)/documents/organizations/$(orgId)/subjects/$(subjectId)).data.docenteId == request.auth.uid;
+        && (
+          get(/databases/$(database)/documents/organizations/$(orgId)/subjects/$(subjectId)).data.docenteId == request.auth.uid
+          || (
+            get(/databases/$(database)/documents/organizations/$(orgId)/subjects/$(subjectId)).data.docenteIds is list
+            && request.auth.uid in get(/databases/$(database)/documents/organizations/$(orgId)/subjects/$(subjectId)).data.docenteIds
+          )
+        );
     }
 
     // El estudiante autenticado está inscrito en la materia (campo studentIds de la materia).

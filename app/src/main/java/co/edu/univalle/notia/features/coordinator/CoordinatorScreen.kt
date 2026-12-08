@@ -1,8 +1,5 @@
 package co.edu.univalle.notia.features.coordinator
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,6 +58,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,45 +80,73 @@ import co.edu.univalle.notia.ui.theme.SuccessBg
 import co.edu.univalle.notia.ui.theme.SuccessText
 import co.edu.univalle.notia.ui.theme.WarningBg
 import co.edu.univalle.notia.ui.theme.WarningText
+import co.edu.univalle.notia.features.organizations.ActiveOrganization
+import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private data class Member(val initials: String, val name: String, val code: String, val role: String)
-private data class Period(val id: Int, val name: String, val start: String, val end: String)
-private data class Subject(
-    val id: Int,
-    val name: String,
-    val code: String,
-    val description: String,
-    val periodId: Int,
-    val teachers: List<String>,
-    val students: Int
-)
-
-private val fakeMembers = listOf(
-    Member("AM", "Ana Castaño", "2380177", "Estudiante"),
-    Member("BM", "Brayan Mejía", "2380472", "Estudiante"),
-    Member("LG", "Laura Gómez", "2380128", "Docente"),
-    Member("GR", "Gustavo Restrepo", "2380618", "Docente"),
-    Member("EV", "Esteban Vargas", "2380288", "Estudiante")
-)
+private typealias Member = CoordinatorMember
+private typealias Period = CoordinatorPeriod
+private typealias Subject = CoordinatorSubject
 
 @Composable
 fun CoordinatorScreen() {
     var bottomSection by remember { mutableIntStateOf(0) }
     var tabSection by remember { mutableIntStateOf(0) }
-    var members by remember { mutableStateOf(fakeMembers) }
-    var periods by remember { mutableStateOf(listOf(
-        Period(1, "2026-I", "01/01/2026", "30/06/2026"),
-        Period(2, "2026-II", "01/07/2026", "30/11/2026")
-    )) }
-    var subjects by remember { mutableStateOf(listOf(
-        Subject(1, "Programación Móvil", "NOT-4F7K", "Curso de programación móvil con Kotlin.", 2, listOf("Gustavo Restrepo"), 28),
-        Subject(2, "Desarrollo Web", "WEB-201", "Arquitecturas y desarrollo de aplicaciones web.", 2, listOf("Laura Gómez"), 32),
-        Subject(3, "Bases de Datos", "BD-102", "Modelado y gestión de bases de datos.", 1, listOf("Laura Gómez"), 24)
-    )) }
-
+    val organization = ActiveOrganization.current
+    val repository = remember { CoordinatorRepository() }
+    var data by remember(organization?.orgId) {
+        mutableStateOf(
+            CoordinatorData(
+                organizationName = organization?.orgName.orEmpty(),
+                inviteCode = organization?.inviteCode,
+                members = emptyList(),
+                periods = emptyList(),
+                subjects = emptyList(),
+            )
+        )
+    }
+    var isLoading by remember(organization?.orgId) { mutableStateOf(true) }
+    var loadError by remember(organization?.orgId) { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    suspend fun reload(): Boolean {
+        isLoading = true
+        loadError = null
+        try {
+            data = repository.load()
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            loadError = e.toCoordinatorMessage()
+            return false
+        } finally {
+            isLoading = false
+        }
+    }
+
+    LaunchedEffect(organization?.orgId) {
+        reload()
+    }
+
+    fun perform(message: String, operation: suspend () -> Unit) {
+        scope.launch {
+            try {
+                operation()
+                if (reload()) {
+                    snackbarHostState.showSnackbar(message)
+                } else {
+                    snackbarHostState.showSnackbar("Se guardó el cambio, pero no se pudo actualizar la pantalla.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar(e.toCoordinatorMessage())
+            }
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -145,19 +171,47 @@ fun CoordinatorScreen() {
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            if (isLoading) {
+                androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            if (loadError != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(loadError.orEmpty(), modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { scope.launch { reload() } }) { Text("Reintentar") }
+                }
+            }
             when (bottomSection) {
                 0 -> CoordinatorPanel(
                     tabSection = tabSection,
                     onTabChange = { tabSection = it },
-                    members = members,
-                    periods = periods,
-                    subjects = subjects,
-                    onMembersChange = { members = it },
-                    onPeriodsChange = { periods = it },
-                    onSubjectsChange = { subjects = it },
+                    organizationName = data.organizationName,
+                    inviteCode = data.inviteCode,
+                    members = data.members,
+                    periods = data.periods,
+                    subjects = data.subjects,
+                    isLoading = isLoading,
+                    onSaveRole = { member, role ->
+                        perform("Rol actualizado") { repository.saveRole(member.uid, role) }
+                    },
+                    onSavePeriod = { period ->
+                        perform("Periodo guardado") { repository.savePeriod(period) }
+                    },
+                    onDeletePeriod = { period ->
+                        perform("Periodo eliminado") { repository.deletePeriod(period.id) }
+                    },
+                    onSaveSubject = { subject ->
+                        perform("Materia guardada") { repository.saveSubject(subject) }
+                    },
+                    onDeleteSubject = { subject ->
+                        perform("Materia eliminada") { repository.deleteSubject(subject.id) }
+                    },
                     onMessage = { scope.launch { snackbarHostState.showSnackbar(it) } }
                 )
-                1 -> ReportsSection(subjects)
+                1 -> ReportsSection()
                 2 -> HistorySection()
                 3 -> ProfileSection()
             }
@@ -169,12 +223,17 @@ fun CoordinatorScreen() {
 private fun CoordinatorPanel(
     tabSection: Int,
     onTabChange: (Int) -> Unit,
+    organizationName: String,
+    inviteCode: String?,
     members: List<Member>,
     periods: List<Period>,
     subjects: List<Subject>,
-    onMembersChange: (List<Member>) -> Unit,
-    onPeriodsChange: (List<Period>) -> Unit,
-    onSubjectsChange: (List<Subject>) -> Unit,
+    isLoading: Boolean,
+    onSaveRole: (Member, String) -> Unit,
+    onSavePeriod: (Period) -> Unit,
+    onDeletePeriod: (Period) -> Unit,
+    onSaveSubject: (Subject) -> Unit,
+    onDeleteSubject: (Subject) -> Unit,
     onMessage: (String) -> Unit
 ) {
     var showSubjectDialog by remember { mutableStateOf(false) }
@@ -190,9 +249,9 @@ private fun CoordinatorPanel(
         item {
             Spacer(Modifier.height(12.dp))
             Text("Coordinación", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text("Academia Matemática", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(organizationName, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
-            InvitationCard(onMessage)
+            InvitationCard(inviteCode, onMessage)
             Spacer(Modifier.height(16.dp))
         }
         item {
@@ -213,31 +272,35 @@ private fun CoordinatorPanel(
                     }
                     Spacer(Modifier.height(8.dp))
                 }
+                if (!isLoading && subjects.isEmpty()) {
+                    item { Text("Esta organización aún no tiene materias.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
                 items(subjects, key = { it.id }) { subject ->
                     SubjectCard(
                         subject,
                         periods.firstOrNull { it.id == subject.periodId }?.name ?: "Sin periodo",
                         onEdit = { editingSubject = subject; showSubjectDialog = true },
                         onAssignments = { subjectForAssignments = subject },
-                        onDelete = {
-                            if (subject.students > 0) onMessage("No se puede eliminar una materia con estudiantes inscritos")
-                            else onSubjectsChange(subjects.filter { it.id != subject.id })
-                        }
+                        onDelete = { onDeleteSubject(subject) },
                     )
                     Spacer(Modifier.height(8.dp))
                 }
             }
-            1 -> items(members, key = { it.code }) { member ->
-                MemberCard(member, members) { newRole ->
-                    val coordinators = members.count { it.role == "Coordinación" }
-                    if (member.role == "Coordinación" && newRole != "Coordinación" && coordinators == 1) {
-                        onMessage("La organización debe tener al menos un Coordinación")
-                    } else {
-                        onMembersChange(members.map { if (it.code == member.code) it.copy(role = newRole) else it })
-                        onMessage("Rol actualizado a $newRole")
-                    }
+            1 -> {
+                if (!isLoading && members.isEmpty()) {
+                    item { Text("Esta organización aún no tiene miembros adicionales.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-                Spacer(Modifier.height(8.dp))
+                items(members, key = { it.uid }) { member ->
+                    MemberCard(member) { newRole ->
+                        val coordinators = members.count { it.role == "Coordinación" }
+                        if (member.role == "Coordinación" && newRole != "Coordinación" && coordinators == 1) {
+                            onMessage("La organización debe tener al menos un Coordinación")
+                        } else {
+                            onSaveRole(member, newRole)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
             }
             2 -> {
                 item {
@@ -248,13 +311,13 @@ private fun CoordinatorPanel(
                     }
                     Spacer(Modifier.height(8.dp))
                 }
+                if (!isLoading && periods.isEmpty()) {
+                    item { Text("Esta organización aún no tiene periodos.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
                 items(periods, key = { it.id }) { period ->
                     PeriodCard(period, subjects.count { it.periodId == period.id },
                         onEdit = { editingPeriod = period; showPeriodDialog = true },
-                        onDelete = {
-                            if (subjects.any { it.periodId == period.id }) onMessage("No se puede eliminar un periodo con materias")
-                            else onPeriodsChange(periods.filter { it.id != period.id })
-                        })
+                        onDelete = { onDeletePeriod(period) })
                     Spacer(Modifier.height(8.dp))
                 }
             }
@@ -268,11 +331,8 @@ private fun CoordinatorPanel(
             existingSubjects = subjects,
             onDismiss = { showSubjectDialog = false },
             onSave = { saved ->
-                val nextId = (subjects.maxOfOrNull { it.id } ?: 0) + 1
-                if (editingSubject == null) onSubjectsChange(subjects + saved.copy(id = nextId))
-                else onSubjectsChange(subjects.map { if (it.id == saved.id) saved else it })
+                onSaveSubject(saved)
                 showSubjectDialog = false
-                onMessage("Materia guardada")
             }
         )
     }
@@ -282,11 +342,8 @@ private fun CoordinatorPanel(
             periods = periods,
             onDismiss = { showPeriodDialog = false },
             onSave = { saved ->
-                val nextId = (periods.maxOfOrNull { it.id } ?: 0) + 1
-                if (editingPeriod == null) onPeriodsChange(periods + saved.copy(id = nextId))
-                else onPeriodsChange(periods.map { if (it.id == saved.id) saved else it })
+                onSavePeriod(saved)
                 showPeriodDialog = false
-                onMessage("Periodo guardado")
             }
         )
     }
@@ -295,28 +352,29 @@ private fun CoordinatorPanel(
             subject = subject,
             members = members,
             onDismiss = { subjectForAssignments = null },
-            onSave = { teachers, students ->
-                onSubjectsChange(subjects.map { if (it.id == subject.id) it.copy(teachers = teachers, students = students) else it })
+            onSave = { teacherIds, studentIds ->
+                onSaveSubject(subject.copy(teacherIds = teacherIds, studentIds = studentIds))
                 subjectForAssignments = null
-                onMessage("Asignaciones guardadas")
             }
         )
     }
 }
 
 @Composable
-private fun InvitationCard(onMessage: (String) -> Unit) {
+private fun InvitationCard(inviteCode: String?, onMessage: (String) -> Unit) {
     val context = LocalContext.current
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.padding(16.dp)) {
             Text("Código de invitación", color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.82f), style = MaterialTheme.typography.labelSmall)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("NOT-4F7K", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(inviteCode ?: "Sin código", color = MaterialTheme.colorScheme.onPrimary, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 IconButton(onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Código de invitación", "NOT-4F7K"))
-                    onMessage("Código copiado")
-                }, modifier = Modifier.background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))) {
+                    if (inviteCode != null) {
+                        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Código de invitación", inviteCode))
+                        onMessage("Código copiado")
+                    }
+                }, enabled = inviteCode != null, modifier = Modifier.background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))) {
                     Icon(Icons.Default.ContentCopy, "Copiar código", tint = MaterialTheme.colorScheme.onPrimary)
                 }
             }
@@ -325,7 +383,7 @@ private fun InvitationCard(onMessage: (String) -> Unit) {
 }
 
 @Composable
-private fun MemberCard(member: Member, members: List<Member>, onRoleChange: (String) -> Unit) {
+private fun MemberCard(member: Member, onRoleChange: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, NotiaBorder)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -364,7 +422,7 @@ private fun SubjectCard(subject: Subject, periodName: String, onEdit: () -> Unit
                     Text(subject.name, fontWeight = FontWeight.Bold)
                     Text("${subject.code} · $periodName", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Text("${subject.students}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("${subject.studentIds.size}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -384,7 +442,7 @@ private fun PeriodCard(period: Period, subjectCount: Int, onEdit: () -> Unit, on
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(period.name, fontWeight = FontWeight.Bold)
-                Text("${period.start} — ${period.end}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${period.startDate} — ${period.endDate}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("$subjectCount materias", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             TextButton(onClick = onEdit) { Text("Editar") }
@@ -399,10 +457,12 @@ private fun SubjectDialog(subject: Subject?, periods: List<Period>, existingSubj
     var name by remember { mutableStateOf(subject?.name ?: "") }
     var code by remember { mutableStateOf(subject?.code ?: "") }
     var description by remember { mutableStateOf(subject?.description ?: "") }
-    var periodId by remember { mutableIntStateOf(subject?.periodId ?: (periods.firstOrNull()?.id ?: 0)) }
+    var periodId by remember { mutableStateOf(subject?.periodId ?: (periods.firstOrNull()?.id ?: "")) }
     var periodExpanded by remember { mutableStateOf(false) }
     val nameError = name.isBlank()
-    val codeError = code.isBlank() || existingSubjects.any { it.id != subject?.id && it.code.equals(code.trim(), ignoreCase = true) && it.periodId == periodId }
+    val codeError = code.isBlank() || existingSubjects.any {
+        it.id != subject?.id && it.code.equals(code.trim(), ignoreCase = true) && it.periodId == periodId
+    }
 
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (subject == null) "Nueva materia" else "Editar materia") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -422,18 +482,32 @@ private fun SubjectDialog(subject: Subject?, periods: List<Period>, existingSubj
                     }
                 }
             }
-            if (subject != null && subject.students > 0) Text("El periodo no puede cambiarse mientras existan notas.", style = MaterialTheme.typography.bodySmall, color = WarningText)
+            if (subject != null) {
+                Text(
+                    "El periodo no puede cambiarse si la materia ya tiene notas registradas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WarningText,
+                )
+            }
         }
-    }, confirmButton = { TextButton(enabled = !nameError && !codeError && periods.isNotEmpty() && (subject == null || subject.students == 0 || periodId == subject.periodId), onClick = {
-        onSave(Subject(subject?.id ?: 0, name.trim(), code.trim().uppercase(), description.trim(), periodId, subject?.teachers ?: emptyList(), subject?.students ?: 0))
+    }, confirmButton = { TextButton(enabled = !nameError && !codeError && periods.isNotEmpty() && periodId.isNotBlank(), onClick = {
+        onSave(Subject(
+            id = subject?.id.orEmpty(),
+            name = name.trim(),
+            code = code.trim().uppercase(),
+            description = description.trim(),
+            periodId = periodId,
+            teacherIds = subject?.teacherIds.orEmpty(),
+            studentIds = subject?.studentIds.orEmpty(),
+        ))
     }) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
 }
 
 @Composable
 private fun PeriodDialog(period: Period?, periods: List<Period>, onDismiss: () -> Unit, onSave: (Period) -> Unit) {
     var name by remember { mutableStateOf(period?.name ?: "") }
-    var start by remember { mutableStateOf(period?.start ?: "") }
-    var end by remember { mutableStateOf(period?.end ?: "") }
+    var start by remember { mutableStateOf(period?.startDate ?: "") }
+    var end by remember { mutableStateOf(period?.endDate ?: "") }
     val nameError = name.isBlank() || periods.any { it.id != period?.id && it.name.equals(name.trim(), ignoreCase = true) }
     fun dateValue(raw: String): Int? {
         val parts = raw.split("/")
@@ -455,70 +529,67 @@ private fun PeriodDialog(period: Period?, periods: List<Period>, onDismiss: () -
             OutlinedTextField(start, { start = it }, label = { Text("Inicio (dd/mm/aaaa)") }, isError = dateError, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(end, { end = it }, label = { Text("Fin (dd/mm/aaaa)") }, isError = dateError, modifier = Modifier.fillMaxWidth())
         }
-    }, confirmButton = { TextButton(enabled = !nameError && !dateError, onClick = { onSave(Period(period?.id ?: 0, name.trim(), start.trim(), end.trim())) }) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
+    }, confirmButton = { TextButton(enabled = !nameError && !dateError, onClick = {
+        onSave(Period(period?.id.orEmpty(), name.trim(), start.trim(), end.trim()))
+    }) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
 }
 
 @Composable
-private fun AssignmentsDialog(subject: Subject, members: List<Member>, onDismiss: () -> Unit, onSave: (List<String>, Int) -> Unit) {
-    var selectedTeachers by remember { mutableStateOf(subject.teachers) }
-    var studentCount by remember { mutableIntStateOf(subject.students) }
+private fun AssignmentsDialog(
+    subject: Subject,
+    members: List<Member>,
+    onDismiss: () -> Unit,
+    onSave: (List<String>, List<String>) -> Unit,
+) {
+    var selectedTeachers by remember(subject.id) { mutableStateOf(subject.teacherIds.toSet()) }
+    var selectedStudents by remember(subject.id) { mutableStateOf(subject.studentIds.toSet()) }
     val teacherMembers = members.filter { it.role == "Docente" }
+    val studentMembers = members.filter { it.role == "Estudiante" }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(subject.name) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Docentes", fontWeight = FontWeight.Bold)
             teacherMembers.forEach { member ->
-                val selected = member.name in selectedTeachers
+                val selected = member.uid in selectedTeachers
                 Row(Modifier.fillMaxWidth().clickable {
-                    selectedTeachers = if (selected) selectedTeachers - member.name else selectedTeachers + member.name
+                    selectedTeachers = if (selected) selectedTeachers - member.uid else selectedTeachers + member.uid
                 }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (selected) Icons.Outlined.Check else Icons.Outlined.Book, null, tint = if (selected) SuccessText else MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(8.dp)); Text(member.name)
                 }
             }
-            OutlinedTextField(studentCount.toString(), { studentCount = it.toIntOrNull()?.coerceIn(0, 500) ?: 0 }, label = { Text("Estudiantes inscritos") }, modifier = Modifier.fillMaxWidth())
+            Text("Estudiantes inscritos", fontWeight = FontWeight.Bold)
+            studentMembers.forEach { member ->
+                val selected = member.uid in selectedStudents
+                Row(Modifier.fillMaxWidth().clickable {
+                    selectedStudents = if (selected) selectedStudents - member.uid else selectedStudents + member.uid
+                }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (selected) Icons.Outlined.Check else Icons.Outlined.Book, null, tint = if (selected) SuccessText else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(8.dp)); Text(member.name)
+                }
+            }
+            if (teacherMembers.isEmpty() || studentMembers.isEmpty()) {
+                Text(
+                    "Los miembros deben tener primero el rol correspondiente para poder asignarlos.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
-    }, confirmButton = { TextButton(onClick = { onSave(selectedTeachers, studentCount) }) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
+    }, confirmButton = {
+        TextButton(onClick = { onSave(selectedTeachers.toList(), selectedStudents.toList()) }) { Text("Guardar") }
+    }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
 }
 
 @Composable
-private fun ReportsSection(subjects: List<Subject>) {
+private fun ReportsSection() {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Reportes", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold); Text("Resumen académico por materia", color = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.height(4.dp)) }
-        items(subjects) { subject ->
-            ReportCard(subject.name)
+        item {
+            Text(
+                "Los reportes aparecerán cuando estén conectados a las notas y matrículas guardadas.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-    }
-}
-
-@Composable
-private fun ReportCard(name: String) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, NotiaBorder)) {
-        Column(Modifier.padding(14.dp)) {
-            Text(name, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ReportChip("Aprobado", "14", SuccessBg, SuccessText, Modifier.weight(1f))
-                ReportChip("En curso", "5", WarningBg, WarningText, Modifier.weight(1f))
-                ReportChip("Sin notas", "3", MaterialTheme.colorScheme.primary.copy(alpha = 0.10f), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Promedio acumulado", style = MaterialTheme.typography.bodySmall)
-                Text("3.84", fontWeight = FontWeight.Bold)
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Promedio publicado", style = MaterialTheme.typography.bodySmall)
-                Text("3.62", fontWeight = FontWeight.Bold)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReportChip(label: String, value: String, background: Color, textColor: Color, modifier: Modifier) {
-    Column(modifier.background(background, RoundedCornerShape(10.dp)).padding(8.dp)) {
-        Text(value, color = textColor, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-        Text(label, color = textColor, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -526,29 +597,28 @@ private fun ReportChip(label: String, value: String, background: Color, textColo
 private fun HistorySection() {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Historial", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold); Text("Cambios publicados en las materias", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        listOf("Ana Castaño" to "3.4 → 4.0", "Brayan Mejía" to "2.8 → 3.2", "Camila Rojas" to "— → 3.4").forEach { (name, change) ->
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, NotiaBorder)) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.History, null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(10.dp)); Column(Modifier.weight(1f)) { Text(name, fontWeight = FontWeight.Bold); Text(change, style = MaterialTheme.typography.bodySmall) }
-                        Text("Hoy", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
+        item {
+            Text(
+                "El historial se mostrará aquí cuando se conecte a los cambios guardados en Firestore.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
 private fun ProfileSection() {
+    val user = FirebaseAuth.getInstance().currentUser
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Top) {
         Text("Perfil", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(16.dp))
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, NotiaBorder), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp)) {
                 Icon(Icons.Default.Person, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
-                Spacer(Modifier.height(8.dp)); Text("Santiago Hernández", fontWeight = FontWeight.Bold); Text("Coordinación", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(8.dp))
+                Text(user?.displayName?.takeIf(String::isNotBlank) ?: "Usuario", fontWeight = FontWeight.Bold)
+                Text(user?.email.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Coordinación", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

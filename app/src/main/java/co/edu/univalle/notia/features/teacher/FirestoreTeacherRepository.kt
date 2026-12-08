@@ -83,13 +83,13 @@ class FirestoreTeacherRepository(
 
     override suspend fun getSubjects(): List<TeacherSubject> = guarded {
         val s = session()
-        val snap = orgRef(s.orgId).collection("subjects")
-            .whereEqualTo("docenteId", s.uid)
-            .get()
-            .awaitTask()
+        val subjects = orgRef(s.orgId).collection("subjects")
+        val legacySubjects = subjects.whereEqualTo("docenteId", s.uid).get().awaitTask()
+        val assignedSubjects = subjects.whereArrayContains("docenteIds", s.uid).get().awaitTask()
+        val subjectDocs = (legacySubjects.documents + assignedSubjects.documents).distinctBy { it.id }
 
         val periodNames = loadPeriodNames(s.orgId)
-        snap.documents.map { doc ->
+        subjectDocs.map { doc ->
             val data = doc.data.orEmpty()
             val periodId = data.text("periodoId", "periodId")
             TeacherSubject(
@@ -111,8 +111,11 @@ class FirestoreTeacherRepository(
             throw TeacherRepositoryException("La materia no existe.")
         }
         val subData = subSnap.data.orEmpty()
-        val docenteId = subData.text("docenteId")
-        if (docenteId != null && docenteId != s.uid) {
+        val teacherIds = (subData["docenteIds"] as? Collection<*>)
+            ?.mapNotNull { it as? String }
+            .orEmpty()
+        val assigned = s.uid in teacherIds || subData.text("docenteId") == s.uid
+        if (!assigned) {
             throw TeacherRepositoryException("No tienes asignada esta materia.")
         }
 
