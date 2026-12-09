@@ -81,8 +81,15 @@ import co.edu.univalle.notia.ui.theme.SuccessText
 import co.edu.univalle.notia.ui.theme.WarningBg
 import co.edu.univalle.notia.ui.theme.WarningText
 import co.edu.univalle.notia.features.organizations.ActiveOrganization
+import co.edu.univalle.notia.features.teacher.FirestoreTeacherRepository
+import co.edu.univalle.notia.features.teacher.GradeHistoryScreen
+import co.edu.univalle.notia.features.teacher.TeacherRepository
+import co.edu.univalle.notia.features.teacher.TeacherRepositoryException
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 private typealias Member = CoordinatorMember
@@ -95,6 +102,8 @@ fun CoordinatorScreen() {
     var tabSection by remember { mutableIntStateOf(0) }
     val organization = ActiveOrganization.current
     val repository = remember { CoordinatorRepository() }
+    val teacherRepository = remember { FirestoreTeacherRepository(allowCoordinatorRead = true) }
+    var historySubject by remember(organization?.orgId) { mutableStateOf<Subject?>(null) }
     var data by remember(organization?.orgId) {
         mutableStateOf(
             CoordinatorData(
@@ -211,8 +220,19 @@ fun CoordinatorScreen() {
                     },
                     onMessage = { scope.launch { snackbarHostState.showSnackbar(it) } }
                 )
-                1 -> ReportsSection()
-                2 -> HistorySection()
+                1 -> ReportsSection(data.subjects, teacherRepository)
+                2 -> {
+                    val selectedSubject = historySubject
+                    if (selectedSubject == null) {
+                        HistorySection(data.subjects) { historySubject = it }
+                    } else {
+                        GradeHistoryScreen(
+                            subjectId = selectedSubject.id,
+                            onBack = { historySubject = null },
+                            repository = teacherRepository,
+                        )
+                    }
+                }
                 3 -> ProfileSection()
             }
         }
@@ -581,27 +601,97 @@ private fun AssignmentsDialog(
 }
 
 @Composable
-private fun ReportsSection() {
+private fun ReportsSection(subjects: List<Subject>, repository: TeacherRepository) {
+    var reports by remember { mutableStateOf<List<CoordinatorSubjectReport>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var attempt by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(subjects, repository, attempt) {
+        isLoading = true
+        errorMessage = null
+        try {
+            reports = coroutineScope {
+                subjects.map { subject ->
+                    async { buildCoordinatorSubjectReport(repository.loadSubjectWorkspace(subject.id)) }
+                }.awaitAll()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: TeacherRepositoryException) {
+            errorMessage = e.message
+        } catch (e: Exception) {
+            errorMessage = "No fue posible cargar los reportes."
+        } finally {
+            isLoading = false
+        }
+    }
+
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Reportes", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold); Text("Resumen académico por materia", color = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.height(4.dp)) }
-        item {
-            Text(
-                "Los reportes aparecerán cuando estén conectados a las notas y matrículas guardadas.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        if (isLoading) {
+            item { androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        } else if (errorMessage != null) {
+            item {
+                Column {
+                    Text(errorMessage.orEmpty(), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { attempt++ }) { Text("Reintentar") }
+                }
+            }
+        } else if (reports.isEmpty()) {
+            item { Text("Esta organización aún no tiene materias.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        } else {
+            items(reports, key = { it.subjectId }) { report ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, NotiaBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(report.subjectName, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Promedio: ${report.average?.toPlainString() ?: "Sin notas"}",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text("Aprobados: ${report.passedCount} · Reprobados: ${report.failedCount}")
+                        Text(
+                            "Estudiantes inscritos: ${report.studentCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun HistorySection() {
+private fun HistorySection(subjects: List<Subject>, onSelectSubject: (Subject) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { Text("Historial", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold); Text("Cambios publicados en las materias", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        item {
-            Text(
-                "El historial se mostrará aquí cuando se conecte a los cambios guardados en Firestore.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        if (subjects.isEmpty()) {
+            item { Text("Esta organización aún no tiene materias.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        } else {
+            item {
+                Text(
+                    "Selecciona una materia para consultar los cambios de sus notas publicadas.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            items(subjects, key = { it.id }) { subject ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, NotiaBorder),
+                    modifier = Modifier.fillMaxWidth().clickable { onSelectSubject(subject) },
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(subject.name, fontWeight = FontWeight.Bold)
+                        Text(subject.code, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
         }
     }
 }
