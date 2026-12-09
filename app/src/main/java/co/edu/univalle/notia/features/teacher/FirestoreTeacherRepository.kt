@@ -62,21 +62,28 @@ class FirestoreTeacherRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
     private val activeOrganization: () -> OrganizationMembership? = { ActiveOrganization.current },
+    private val allowCoordinatorRead: Boolean = false,
 ) : TeacherRepository {
 
-    private data class Session(val uid: String, val orgId: String, val orgName: String)
+    private data class Session(
+        val uid: String,
+        val orgId: String,
+        val orgName: String,
+        val isCoordinator: Boolean,
+    )
 
-    private fun session(): Session {
+    private fun session(allowCoordinator: Boolean = false): Session {
         val uid = auth.currentUser?.uid
             ?: throw TeacherRepositoryException("Inicia sesión para gestionar tus materias.")
         val org = activeOrganization()
         if (org == null || org.orgId.isBlank()) {
             throw TeacherRepositoryException("Selecciona una organización para ver tus materias.")
         }
-        if (org.role != Roles.TEACHER) {
+        val isCoordinator = org.role == Roles.COORDINATION
+        if (org.role != Roles.TEACHER && !(allowCoordinator && allowCoordinatorRead && isCoordinator)) {
             throw TeacherRepositoryException("Tu rol en esta organización no es Docente.")
         }
-        return Session(uid = uid, orgId = org.orgId, orgName = org.orgName)
+        return Session(uid = uid, orgId = org.orgId, orgName = org.orgName, isCoordinator = isCoordinator)
     }
 
     private fun orgRef(orgId: String): DocumentReference =
@@ -173,7 +180,7 @@ class FirestoreTeacherRepository(
     }
 
     override suspend fun loadSubjectWorkspace(subjectId: String): TeacherSubjectWorkspace = guarded {
-        val s = session()
+        val s = session(allowCoordinator = true)
         val subRef = subjectRef(s.orgId, subjectId)
         val subSnap = subRef.get().awaitTask()
         if (!subSnap.exists()) {
@@ -184,7 +191,7 @@ class FirestoreTeacherRepository(
             ?.mapNotNull { it as? String }
             .orEmpty()
         val assigned = s.uid in teacherIds || subData.text("docenteId") == s.uid
-        if (!assigned) {
+        if (!assigned && !s.isCoordinator) {
             throw TeacherRepositoryException("No tienes asignada esta materia.")
         }
 
@@ -510,7 +517,7 @@ class FirestoreTeacherRepository(
     }
 
     override suspend fun loadHistory(subjectId: String): List<GradeChange> = guarded {
-        val s = session()
+        val s = session(allowCoordinator = true)
         val docs = subjectRef(s.orgId, subjectId).collection("history").get().awaitTask().documents
             .map { it.data.orEmpty() }
         val authorNames = coroutineScope {

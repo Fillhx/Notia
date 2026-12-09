@@ -5,6 +5,8 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.functions.FirebaseFunctions
+import com.google.firebase.functions.FirebaseFunctionsException
 import kotlinx.coroutines.tasks.await
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -49,6 +51,7 @@ data class CoordinatorData(
 class CoordinatorRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance(),
+    private val functions: FirebaseFunctions = FirebaseFunctions.getInstance("us-central1"),
 ) {
     private val orgId: String
         get() {
@@ -218,17 +221,10 @@ class CoordinatorRepository(
     }
 
     suspend fun deleteSubject(subjectId: String) {
-        val subject = organizationRef().collection("subjects").document(subjectId)
-        if (!subject.collection("grades").limit(1).get().await().isEmpty) {
-            throw CoordinatorException("No se puede eliminar una materia con notas registradas.")
-        }
-        if (!subject.collection("activities").limit(1).get().await().isEmpty) {
-            throw CoordinatorException("Elimina primero las actividades de esta materia.")
-        }
-        if (!subject.collection("history").limit(1).get().await().isEmpty) {
-            throw CoordinatorException("No se puede eliminar una materia con historial de notas.")
-        }
-        subject.delete().await()
+        functions
+            .getHttpsCallable("deleteSubjectSafely")
+            .call(mapOf("orgId" to orgId, "subjectId" to subjectId))
+            .await()
     }
 
     private fun organizationRef() = db.collection("organizations").document(orgId)
@@ -253,6 +249,7 @@ class CoordinatorException(message: String) : Exception(message)
 
 internal fun Throwable.toCoordinatorMessage(): String = when (this) {
     is CoordinatorException -> message ?: "No se pudo completar la operación."
+    is FirebaseFunctionsException -> message ?: "No se pudo completar la operación en el servidor."
     is FirebaseFirestoreException -> when (code) {
         FirebaseFirestoreException.Code.PERMISSION_DENIED ->
             "Firestore rechazó la operación. Verifica tu rol y las reglas desplegadas."

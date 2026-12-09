@@ -18,7 +18,7 @@ Notia es una aplicación móvil Android para la gestión de notas académicas. C
 | Organizaciones y roles | Crear organizaciones, unirse con código de invitación y gestión de roles |
 | Estudiante | Consulta de materias y notas, simulador de nota final |
 | Docente | Registro, borrador y publicación de notas |
-| Coordinación | Panel de miembros, materias y periodos |
+| Coordinación | Panel de miembros, materias y periodos, reportes académicos e historial de notas |
 
 ## Tecnologías
 
@@ -60,6 +60,22 @@ También se puede compilar desde la terminal:
 ```bash
 ./gradlew :app:assembleDebug
 ```
+
+### Firebase Functions y reglas de Firestore
+
+El borrado seguro de materias se ejecuta en `functions/src/index.ts`: valida el rol de Coordinación, bloquea temporalmente nuevas escrituras y comprueba las subcolecciones `grades`, `activities` e `history` antes de borrar el documento. El cliente no puede borrar directamente materias; despliega esta función junto con las reglas para habilitar el flujo.
+
+Se requiere Node.js 24, Firebase CLI actualizado y un proyecto Firebase con facturación habilitada para Cloud Functions. Desde la raíz:
+
+```bash
+firebase login
+firebase use --add
+npm --prefix functions ci
+npm --prefix functions run build
+npx firebase-tools@latest deploy --only functions,firestore:rules
+```
+
+La app invoca la función en `us-central1`. Configura `google-services.json` para el mismo proyecto Firebase antes de ejecutar la app.
 
 ## Integrantes
 
